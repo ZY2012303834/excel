@@ -11,9 +11,10 @@ import (
 
 // boundSheet 是 globals 里 BoundSheet8 记录给出的一张表的定位信息。
 type boundSheet struct {
-	name   string
-	offset uint32 // 该表 BOF 在 Workbook 流内的字节偏移
-	hidden uint8
+	name     string
+	offset   uint32 // 该表 BOF 在 Workbook 流内的字节偏移
+	hidden   uint8
+	fallback bool // 无 BoundSheet 时合成的兜底表，允许从头重扫
 }
 
 // Decode 把一段 BIFF8 Workbook 流解码为统一模型。
@@ -71,7 +72,11 @@ globals:
 				customFormats[id] = code
 			}
 		case rtDate1904:
-			wb.DateSystem = model.Date1904
+			// 必须看值：xlwt 及部分 Excel 版本总是写这条记录但值为 0（仍是 1900 系统），
+			// 只看记录存在会让全部日期列偏移 1462 天。
+			if date1904Flag(r.data) {
+				wb.DateSystem = model.Date1904
+			}
 		}
 	}
 
@@ -81,9 +86,10 @@ globals:
 
 	if len(sheets) == 0 {
 		// 没有 BoundSheet（异常或极简文件）：把 globals 之后的内容当作一张表。
-		sheets = []boundSheet{{name: "Sheet1", offset: uint32(rd.pos)}}
+		sheets = []boundSheet{{name: "Sheet1", offset: uint32(rd.pos), fallback: true}}
 	}
 
+	lostSST := 0
 	for i, bs := range sheets {
 		sh, err := addSheet(wb, bs.name, i)
 		if err != nil {
@@ -91,15 +97,25 @@ globals:
 		}
 		start := int(bs.offset)
 		if start <= 0 || start >= len(b) {
-			start = int(bs.offset) % len(b) // 坏偏移兜底，尽量不整体失败
+			if !bs.fallback {
+				// 坏偏移不做取模兜底：那会把解析器送到流中随机位置，产出静默的错数据。
+				wb.AddWarning(fmt.Sprintf("xls: sheet %q has invalid stream offset %d; its content was skipped", bs.name, bs.offset))
+				continue
+			}
+			// 兜底表且 globals 已扫到流尾：从流首重扫（单流极简文件的记录混在一起）。
+			start = 0
 		}
-		gotFormula, err := parseSheet(b, start, sh, sst, xfToStyle)
+		gotFormula, lost, err := parseSheet(b, start, sh, sst, xfToStyle)
 		if err != nil {
 			return nil, err
 		}
+		lostSST += lost
 		sawFormula = sawFormula || gotFormula
 	}
 
+	if lostSST > 0 {
+		wb.AddWarning(fmt.Sprintf("xls: %d cell(s) reference a missing shared string and were skipped", lostSST))
+	}
 	if sawFormula {
 		wb.AddWarning("xls formulas are read as their cached values; the Ptg expressions are not decompiled")
 	}
@@ -107,30 +123,43 @@ globals:
 	return wb, nil
 }
 
-// parseBoundSheet 解析 BoundSheet8：[4] 流偏移、[4] cch、[5] hidden、[6] 编码标志、[7:] 名称。
+// parseBoundSheet 解析 BoundSheet8：[0:4] lbPlyPos、[4:6] hsState、[6] cch、
+// [7] 编码标志、[8:] 名称（XLUnicodeString 头是 1 字节 cch，不是 2 字节）。
 func parseBoundSheet(d []byte) (boundSheet, bool) {
-	if len(d) < 7 {
+	if len(d) < 8 {
 		return boundSheet{}, false
 	}
 	off := binary.LittleEndian.Uint32(d[0:])
-	cch := int(d[4])
-	hidden := d[5]
-	utf16 := d[6] != 0
+	cch := int(d[6])
+	hidden := d[4] // hsState 低字节：0 可见、1 隐藏、2 深度隐藏
+	utf16 := d[7] != 0
 	name := ""
 	if utf16 {
-		end := 7 + cch*2
+		end := 8 + cch*2
 		if end > len(d) {
 			end = len(d)
 		}
-		name = decodeUTF16LE(d[7:end])
+		name = decodeUTF16LE(d[8:end])
 	} else {
-		end := 7 + cch
+		end := 8 + cch
 		if end > len(d) {
 			end = len(d)
 		}
-		name = decodeLatin1(d[7:end])
+		name = decodeLatin1(d[8:end])
 	}
 	return boundSheet{name: name, offset: off, hidden: hidden}, true
+}
+
+// date1904Flag 读取 DATE1904 记录的 2 字节布尔值（截断时宽容到 1 字节）。
+func date1904Flag(d []byte) bool {
+	switch {
+	case len(d) >= 2:
+		return binary.LittleEndian.Uint16(d) != 0
+	case len(d) == 1:
+		return d[0] != 0
+	default:
+		return false
+	}
 }
 
 // parseFormat 解析 FORMAT 记录：[2] ifmt、其后一条 Unicode 串（跨 CONTINUE 已并入？
@@ -163,27 +192,30 @@ func buildStyles(wb *model.Workbook, ifmts []uint32, custom map[uint32]string) [
 	return out
 }
 
-// parseSheet 从给定偏移解析一张工作表的记录，填充 sh；返回是否遇到公式。
-func parseSheet(b []byte, start int, sh *model.Sheet, sst []string, xfToStyle []uint32) (bool, error) {
+// parseSheet 从给定偏移解析一张工作表的记录，填充 sh；返回是否遇到公式
+// 以及因 SST 索引越界而丢掉的单元格数。
+func parseSheet(b []byte, start int, sh *model.Sheet, sst []string, xfToStyle []uint32) (bool, int, error) {
 	rd := newReader(b, start)
 	sawFormula := false
+	lost := 0
 	for !rd.done() {
 		r, ok, err := rd.next()
 		if err != nil {
-			return sawFormula, err
+			return sawFormula, lost, err
 		}
 		if !ok {
 			break
 		}
 		switch r.typ {
 		case rtEOF:
-			return sawFormula, nil
+			return sawFormula, lost, nil
 		case rtLabelSST:
 			if len(r.data) < 10 {
 				continue
 			}
 			isst := int(binary.LittleEndian.Uint32(r.data[6:]))
 			if isst < 0 || isst >= len(sst) {
+				lost++ // 坏索引静默丢格会让缺数据不可观察，计入汇总 warning
 				continue
 			}
 			setCell(sh, r.data, model.StringVal(sst[isst]), xfToStyle)
@@ -199,7 +231,7 @@ func parseSheet(b []byte, start int, sh *model.Sheet, sst []string, xfToStyle []
 			setCell(sh, r.data, model.NumberVal(DecodeRK(binary.LittleEndian.Uint32(r.data[6:]))), xfToStyle)
 		case rtMulRK:
 			if err := parseMulRK(sh, r.data, xfToStyle); err != nil {
-				return sawFormula, err
+				return sawFormula, lost, err
 			}
 		case rtBoolErr:
 			if len(r.data) < 8 {
@@ -235,7 +267,7 @@ func parseSheet(b []byte, start int, sh *model.Sheet, sst []string, xfToStyle []
 				// 结果字符串在紧随其后的 STRING 记录里。
 				s2, ok2, e2 := rd.next()
 				if e2 != nil {
-					return sawFormula, e2
+					return sawFormula, lost, e2
 				}
 				if ok2 && s2.typ == rtString {
 					if txt, okt := parseStringRecord(s2); okt {
@@ -247,7 +279,7 @@ func parseSheet(b []byte, start int, sh *model.Sheet, sst []string, xfToStyle []
 			setCell(sh, r.data, v, xfToStyle)
 		}
 	}
-	return sawFormula, nil
+	return sawFormula, lost, nil
 }
 
 // parseMulRK 解析连续 RK 单元格：rw、colFirst、[ixfe,rk]*、colLast。

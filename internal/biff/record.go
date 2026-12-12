@@ -209,6 +209,12 @@ func (s *segReader) readUnicode(cch int, high bool) string {
 		seg := s.cur()
 		if high {
 			n := s.avail() / 2
+			if n == 0 {
+				// 段尾剩 1 个零头字节凑不成一个 UTF-16 字符：丢弃零头并推进到
+				// 下一段（含 grbit 重读），否则 rem 不减、循环不进反退。
+				s.off = len(seg)
+				continue
+			}
 			if n > rem {
 				n = rem
 			}
