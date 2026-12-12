@@ -232,7 +232,21 @@ func readDimension(sh *model.Sheet, start xml.StartElement, st *sheetState) {
 	}
 	sh.Dimensions = r
 	sh.HasDimensions = true
+	// 用自报维度高度预分配行存储，省掉前若干轮几何翻倍。
+	// dimension 不可信（Excel 时常残留旧范围或写错），故设上限：
+	// 谎报成大维度但实际行很少时不至于白占内存，超出部分交给 SetRow 的倍增扩容；
+	// 且仅在尚未读入任何行时替换（<dimension> 位于 <sheetData> 之前），不冲掉已解析的行。
+	if height := r.To.Row - r.From.Row + 1; height > 1 && sh.Rows.RowCount() == 0 {
+		if height > maxDimensionPrealloc {
+			height = maxDimensionPrealloc
+		}
+		sh.Rows = model.NewMemRowStoreCap(height)
+	}
 }
+
+// maxDimensionPrealloc 是按 <dimension> 预分配行存储的槽位上限：
+// 64K 行指针约 512KB，够覆盖绝大多数真实表，又能挡住维度谎报导致的爆内存。
+const maxDimensionPrealloc = 1 << 16
 
 func paneName(s string) uint8 {
 	switch strings.ToLower(s) {
@@ -379,9 +393,11 @@ func (st *sheetState) readRow(dec *xml.Decoder, sh *model.Sheet, start xml.Start
 			}
 			carries = true
 			row.SetCell(c.Col, c)
-			if err := sh.SetCell(c); err != nil {
-				return err
-			}
+			// 不再调 sh.SetCell：那会为每个格子往一个“注定被行末覆盖的
+			// 占位行”上追加（每行多一次 NewRow + 每格多一次无效写入），
+			// 并把 SetRow 调用翻倍放大扩容成本。行的注册留到行末统一 SetRow 一次，
+			// 循环内只把坐标并入维度盒。
+			sh.TrackCell(idx, c.Col)
 			st.cells++
 			if st.opt.MaxCells > 0 && st.cells > st.opt.MaxCells {
 				return excelerr.TooLarge("cells", int64(st.cells), int64(st.opt.MaxCells))

@@ -177,7 +177,7 @@ func (c *Cell) IsDate(wb *Workbook) bool {
 	if c.Kind == CellDate {
 		return true
 	}
-	return IsDateFormat(wb.Styles.FormatCode(c.StyleID))
+	return wb.Styles.IsDateFormat(c.StyleID)
 }
 
 // Time 把单元格解释为时间。数值按工作簿的日期系统换算。

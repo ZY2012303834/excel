@@ -106,6 +106,33 @@ var timeBrackets = map[string]bool{
 	"[hh]": true, "[mm]": true, "[ss]": true,
 }
 
+// isBuiltinDateOrTimeID 判定一个内置格式 ID 是否属于日期/时间。
+//
+// 内置号表按 ECMA-376 存在大量 locale 专有项（中文/WPS 常用的 27–36、
+// 50–69 等），逐个补 code 既繁琐又易错，且号表未收录时 FormatCode 返回空串、
+// IsDateFormat("") 为假 → 日期列退化成序列号。这里按 ID 区间直接判定，
+// 不依赖 code 是否收录。
+//
+// 区间依据 Excel/POI 的内置格式约定：
+//   - 14–22：基本日期时间（m/d/yy、h:mm 等）；
+//   - 23–36：国际区/东亚 locale 日期时间（POI 注为 reserved for international）；
+//   - 45–47：时长（mm:ss、[h]:mm:ss）；
+//   - 50–69：zh/ja/ko 等 locale 日期。
+//
+// 必须排除在外的非日期项：37–44（括号/会计专用）、48（科学计数 ##0.0E+0）、49（文本 @）。
+func isBuiltinDateOrTimeID(id uint32) bool {
+	switch {
+	case id >= 14 && id <= 36:
+		return true
+	case id >= 45 && id <= 47:
+		return true
+	case id >= 50 && id <= 69:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsDateFormat 依据格式代码启发式判断其是否为日期或时间格式。
 //
 // Excel 存储层没有日期类型，日期就是带日期格式的浮点序列号，

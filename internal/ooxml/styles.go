@@ -839,12 +839,13 @@ func (st *Styles) register(x xfRec, fontOf, fillOf, borderOf []uint32,
 		s.NumFmt = code
 		// 自定义格式代码要登记进表，否则写入阶段无法还原 numFmts 段。
 		st.Table.InternNumFmt(model.NumberFormat{ID: x.numFmtID, Code: code})
-	} else if x.numFmtID != 0 {
-		if _, ok := model.BuiltinNumFmt(x.numFmtID); !ok {
-			// 引用了一个既非内置、又没有代码的 ID：文件自身有问题。
-			// 不报错，按 General(0) 处理，原始部件仍在 RawParts 里可查。
-			s.NumFmtID = 0
-		}
+	} else if x.numFmtID >= model.NumFmtCustomFrom {
+		// 自定义区（>=164）却找不到对应的 <numFmt> 定义：文件自身有问题，
+		// 按 General(0) 处理，原始部件仍在 RawParts 里可查。
+		// 关键：不能把内置保留区（0~163）里号表未收录的 ID（如 locale 日期
+		// 27–36、50–69）也一并清零——那会在样式解析阶段就抹掉日期信息，
+		// 让日期列退化成序列号；写侧重建时也会错误地吐出 numFmtId="0"。
+		s.NumFmtID = 0
 	}
 	return register(s)
 }

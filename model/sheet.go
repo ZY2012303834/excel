@@ -225,6 +225,17 @@ func (s *Sheet) SetNumber(row, col int, num float64) error {
 	return s.SetValue(row, col, NumberVal(num))
 }
 
+// TrackCell 把坐标并入本表的数据维度盒，但不登记单元格本身。
+//
+// 读取器在行末统一把整行写进行存储，这里只让维度盒跟上已出现的格子，
+// 避免为合并维度而重复建行、重复置脏。
+func (s *Sheet) TrackCell(row, col int) {
+	if s == nil {
+		return
+	}
+	s.trackDimension(row, col)
+}
+
 func (s *Sheet) trackDimension(row, col int) {
 	if !s.HasDimensions {
 		s.Dimensions = Range{
@@ -297,6 +308,43 @@ func (s *Sheet) AddMerged(r Range) error {
 	s.Merged = append(s.Merged, r)
 	s.Dirty = true
 	return nil
+}
+
+// ValueWithMerge 返回 (row, col) 的取值；若该格落在某个合并区域内但不是
+// 左上角锚点，回取锚点格的值。
+//
+// 合并单元格只有锚点存有值，其余格子是空的：直接 Value()/Cell() 取非
+// 锚点得到空值，按固定行取合并标题时就会丢内容。
+//
+// 这里只读，绝不回填进模型——回填会把每个被合并格都置脏，破坏
+// 「未脏部件按原字节回写」的保真路径。合并少时线性扫描开销可忽。
+func (s *Sheet) ValueWithMerge(row, col int) CellValue {
+	if s == nil {
+		return BlankVal()
+	}
+	if c := s.Cell(row, col); c != nil && c.Kind != CellBlank {
+		return c.Value
+	}
+	// 本格为空（不存在或显式空值）：若处在合并区域，回取左上角锚点的值。
+	if rng, ok := s.mergeCovering(row, col); ok {
+		if a := s.Cell(rng.From.Row, rng.From.Col); a != nil {
+			return a.Value
+		}
+	}
+	return BlankVal()
+}
+
+// mergeCovering 返回第一个覆盖 (row,col) 的合并区域。
+func (s *Sheet) mergeCovering(row, col int) (Range, bool) {
+	if s == nil {
+		return Range{}, false
+	}
+	for _, r := range s.Merged {
+		if r.Contains(row, col) {
+			return r, true
+		}
+	}
+	return Range{}, false
 }
 
 // SetColumn 记录一段列的宽度与格式设置。

@@ -68,9 +68,21 @@ func (s *MemRowStore) SetRow(index int, r *Row) error {
 		return excelerr.OutOfRange("row", index, MaxRowIndex)
 	}
 	if index >= len(s.rows) {
-		grow := make([]*Row, index+1)
-		copy(grow, s.rows)
-		s.rows = grow
+		// 几何扩容：逐行 SetRow 到第 n 行若每次都按 index+1 整片重建，
+		// 大表会退化成 O(n²) 拷贝（9.4 万行实测约 44 亿次指针拷贝，
+		// GC 被喂爆）。容量够就只延长 len（新槽位天然为 nil，空行语义
+		// 与按坐标寻址不变），不够才按倍增重建一次。
+		if index < cap(s.rows) {
+			s.rows = s.rows[:index+1]
+		} else {
+			size := index + 1
+			if doubled := cap(s.rows) * 2; doubled > size {
+				size = doubled
+			}
+			grow := make([]*Row, size)
+			copy(grow, s.rows)
+			s.rows = grow[:index+1]
+		}
 	}
 	if r != nil {
 		r.Index = index

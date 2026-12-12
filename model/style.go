@@ -398,6 +398,28 @@ func (t *StyleTable) FormatCode(styleID uint32) string {
 	return code
 }
 
+// IsDateFormat 报告某样式是否为日期/时间格式：先看已解析出的格式代码，
+// 代码为空（内置号表未收录）时回落到内置 ID 区间判定。
+//
+// 这一步专防 locale 日期（如 27–36、50–69）因号表未收录而被误判为
+// 普通数字、日期退化为序列号。
+func (t *StyleTable) IsDateFormat(styleID uint32) bool {
+	if t == nil {
+		return false
+	}
+	st, ok := t.Style(styleID)
+	if !ok {
+		return false
+	}
+	if st.NumFmt != "" {
+		return IsDateFormat(st.NumFmt)
+	}
+	if code, known := BuiltinNumFmt(st.NumFmtID); known {
+		return IsDateFormat(code)
+	}
+	return isBuiltinDateOrTimeID(st.NumFmtID)
+}
+
 // Len 返回样式条目总数，用于 XLS 的 XF 上限检查。
 func (t *StyleTable) Len() int {
 	if t == nil {

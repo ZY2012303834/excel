@@ -7,8 +7,11 @@ package excel
 //   - 驱动包自身不 import 根包，注册链路始终是 格式包 -> driver -> 根包空导入，
 //     不会因为图省事而在格式包里写调度逻辑而形成反向依赖。
 //
-// 未列出的格式（XLS、XLSB、CSV、ODS、SpreadsheetML、HTML）会在
+// 未列出的格式（ODS、SpreadsheetML、HTML）会在
 // open 处报 ErrUnsupportedFormat，而不是返回一个空工作簿骗过调用方。
 import (
+	_ "github.com/ZY2012303834/excel/csv"
+	_ "github.com/ZY2012303834/excel/xls"
+	_ "github.com/ZY2012303834/excel/xlsb"
 	_ "github.com/ZY2012303834/excel/xlsx"
 )
