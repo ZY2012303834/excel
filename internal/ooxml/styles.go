@@ -551,22 +551,28 @@ func readAlignment(start xml.StartElement) alignRec {
 
 // readColor 读取 OOXML 的颜色属性集合。
 func readColor(start xml.StartElement) colorRec {
+	return readColorMap(attrsOf(start))
+}
+
+// readColorMap 是属性字典版，供 quickxml 热栈的 sheetPr tabColor 使用
+// （样式部件继续走 encoding/xml 一侧）。
+func readColorMap(m attrMap) colorRec {
 	c := colorRec{set: true, indexed: -1, theme: -1}
-	if rgb, ok := attr(start, "rgb"); ok && rgb != "" {
+	if rgb := m.str("rgb", ""); rgb != "" {
 		c.argb = parseARGB(rgb)
 	}
-	if v, ok := attr(start, "indexed"); ok {
+	if v, ok := m["indexed"]; ok {
 		if n, valid := parseInt(v); valid {
 			c.indexed = n
 		}
 	}
-	if v, ok := attr(start, "theme"); ok {
+	if v, ok := m["theme"]; ok {
 		if n, valid := parseInt(v); valid {
 			c.theme = n
 		}
 	}
-	c.tint = attrFloat(start, "tint", 0)
-	if attrBool(start, "auto", false) {
+	c.tint = m.floaty("tint", 0)
+	if m.boolean("auto", false) {
 		c.auto = true
 	}
 	return c

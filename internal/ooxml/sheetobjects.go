@@ -1,23 +1,24 @@
 package ooxml
 
 import (
-	"encoding/xml"
 	"strings"
 
 	"github.com/ZY2012303834/excel/internal/opc"
+	"github.com/ZY2012303834/excel/internal/quickxml"
 	"github.com/ZY2012303834/excel/model"
 )
 
 // 本文件解析 worksheet 里挂在表级而非格级的对象：
 // 合并、超链接、数据验证、条件格式、自动筛选。
+// 与 page.go 同理，全部在 quickxml 热栈上。
 
 // readMergeCells 读取 <mergeCells><mergeCell ref="A1:B2"/></mergeCells>。
-func (st *sheetState) readMergeCells(dec *xml.Decoder, sh *model.Sheet) error {
-	return eachChildAttrs(dec, "mergeCells", func(child xml.StartElement) {
-		if child.Name.Local != "mergeCell" {
+func (st *sheetState) readMergeCells(d *quickxml.Dec, sh *model.Sheet) error {
+	return eachChildAttrsQ(d, "mergeCells", func(name string, child attrMap) {
+		if name != "mergeCell" {
 			return
 		}
-		ref := attrString(child, "ref", "")
+		ref := child.str("ref", "")
 		r, ok := parseRangeLoose(ref)
 		if !ok {
 			st.opt.Notes.Addf("ignore malformed mergeCell ref %q", truncText(ref, 32))
@@ -37,22 +38,22 @@ func (st *sheetState) readMergeCells(dec *xml.Decoder, sh *model.Sheet) error {
 //
 // 目标有三种来源：r:id 指向关系表（外部 URL 或包内部件）、
 // location 给出簿内跳转、两者皆无则只是一段死文本。
-func (st *sheetState) readHyperlinks(dec *xml.Decoder, sh *model.Sheet) error {
-	return eachChildAttrs(dec, "hyperlinks", func(child xml.StartElement) {
-		if child.Name.Local != "hyperlink" {
+func (st *sheetState) readHyperlinks(d *quickxml.Dec, sh *model.Sheet) error {
+	return eachChildAttrsQ(d, "hyperlinks", func(name string, child attrMap) {
+		if name != "hyperlink" {
 			return
 		}
-		ref := attrString(child, "ref", "")
+		ref := child.str("ref", "")
 		if strings.TrimSpace(ref) == "" {
 			st.opt.Notes.Add("ignore hyperlink without ref")
 			return
 		}
 		h := &model.Hyperlink{
 			Range:    ref,
-			Tooltip:  attrString(child, "tooltip", ""),
-			Location: attrString(child, "location", ""),
+			Tooltip:  child.str("tooltip", ""),
+			Location: child.str("location", ""),
 		}
-		id, hasID := attr(child, "id")
+		id, hasID := child["id"]
 		switch {
 		case hasID:
 			rel, ok := st.opt.Rels[id]
@@ -143,12 +144,12 @@ var errorStyles = map[string]uint8{
 }
 
 // readDataValidations 读取 <dataValidations> 容器。
-func (st *sheetState) readDataValidations(dec *xml.Decoder, sh *model.Sheet) error {
-	return forEachChild(dec, "dataValidations", func(child xml.StartElement) error {
-		if child.Name.Local != "dataValidation" {
-			return skipElement(dec)
+func (st *sheetState) readDataValidations(d *quickxml.Dec, sh *model.Sheet) error {
+	return forEachChildQ(d, "dataValidations", func() error {
+		if string(d.Name()) != "dataValidation" {
+			return skipElementQ(d)
 		}
-		v, err := st.readDataValidation(dec, child)
+		v, err := st.readDataValidation(d)
 		if err != nil {
 			return err
 		}
@@ -157,26 +158,27 @@ func (st *sheetState) readDataValidations(dec *xml.Decoder, sh *model.Sheet) err
 	})
 }
 
-func (st *sheetState) readDataValidation(dec *xml.Decoder, start xml.StartElement) (*model.DataValidation, error) {
+func (st *sheetState) readDataValidation(d *quickxml.Dec) (*model.DataValidation, error) {
+	start := attrMapOf(d)
 	v := &model.DataValidation{
-		Type:       validationTypes[attrString(start, "type", "none")],
-		Operator:   validationOps[attrString(start, "operator", "between")],
-		AllowBlank: attrBool(start, "allowBlank", false),
-		ShowInput:  attrBool(start, "showInputMessage", false),
+		Type:       validationTypes[start.str("type", "none")],
+		Operator:   validationOps[start.str("operator", "between")],
+		AllowBlank: start.boolean("allowBlank", false),
+		ShowInput:  start.boolean("showInputMessage", false),
 		// OOXML 把输入提示叫 prompt/promptTitle，模型侧沿用 Excel 界面的叫法。
-		InputTitle:   attrString(start, "promptTitle", ""),
-		InputMessage: attrString(start, "prompt", ""),
-		ShowError:    attrBool(start, "showErrorMessage", false),
-		ErrorTitle:   attrString(start, "errorTitle", ""),
-		ErrorMessage: attrString(start, "error", ""),
-		ErrorStyle:   errorStyles[attrString(start, "errorStyle", "stop")],
+		InputTitle:   start.str("promptTitle", ""),
+		InputMessage: start.str("prompt", ""),
+		ShowError:    start.boolean("showErrorMessage", false),
+		ErrorTitle:   start.str("errorTitle", ""),
+		ErrorMessage: start.str("error", ""),
+		ErrorStyle:   errorStyles[start.str("errorStyle", "stop")],
 	}
-	if _, ok := validationTypes[attrString(start, "type", "none")]; !ok {
-		st.markRaw("unknown data validation type " + truncText(attrString(start, "type", ""), 24))
+	if _, ok := validationTypes[start.str("type", "none")]; !ok {
+		st.markRaw("unknown data validation type " + truncText(start.str("type", ""), 24))
 	}
 
 	// sqref 可以是空格分隔的多个区域，也允许整列写法。
-	sqref := attrString(start, "sqref", "")
+	sqref := start.str("sqref", "")
 	refs, bad := parseSQRef(sqref)
 	v.Sqref = refs
 	if bad > 0 {
@@ -187,36 +189,37 @@ func (st *sheetState) readDataValidation(dec *xml.Decoder, start xml.StartElemen
 		st.opt.Notes.Add("data validation without an applicable range")
 	}
 
+	var scratch []byte
 	for {
-		tok, err := dec.Token()
+		op, err := d.Next()
 		if err != nil {
-			return v, wrapDecodeError(err)
+			return v, wrapQ(err)
 		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			if t.Name.Local == "dataValidation" {
+		switch op {
+		case quickxml.OpEnd:
+			if string(d.Name()) == "dataValidation" {
 				return v, nil
 			}
-		case xml.StartElement:
-			switch t.Name.Local {
-			case "formula1":
-				v.Formula1, err = textUntil(dec)
-				if err != nil {
+		case quickxml.OpStart:
+			switch string(d.Name()) {
+			case "formula1", "formula2":
+				isF1 := string(d.Name()) == "formula1"
+				if err := textUntilQ(d, &scratch); err != nil {
 					return v, err
 				}
-			case "formula2":
-				v.Formula2, err = textUntil(dec)
-				if err != nil {
-					return v, err
+				if isF1 {
+					v.Formula1 = string(scratch)
+				} else {
+					v.Formula2 = string(scratch)
 				}
 			case "extLst":
 				// x14 的扩展验证（如自定义序列）本层不解。
 				st.markRaw("extended data validation")
-				if err := skipElement(dec); err != nil {
+				if err := skipElementQ(d); err != nil {
 					return v, err
 				}
 			default:
-				if err := skipElement(dec); err != nil {
+				if err := skipElementQ(d); err != nil {
 					return v, err
 				}
 			}
@@ -259,12 +262,12 @@ var fullyMappable = map[uint8]bool{
 //
 // 该元素在 worksheet 里可以出现多次，不像其他对象那样有统一容器，
 // 因此由主循环直接派发进来。
-func (st *sheetState) readConditionalFormatting(dec *xml.Decoder, sh *model.Sheet, start xml.StartElement) error {
-	refs, bad := parseSQRef(attrString(start, "sqref", ""))
+func (st *sheetState) readConditionalFormatting(d *quickxml.Dec, sh *model.Sheet) error {
+	refs, bad := parseSQRef(attrMapOf(d).str("sqref", ""))
 	if bad > 0 {
 		st.markRaw("conditional formatting reference outside this sheet")
 	}
-	rules, err := st.readCfRules(dec, refs)
+	rules, err := st.readCfRules(d, refs)
 	if err != nil {
 		return err
 	}
@@ -272,33 +275,34 @@ func (st *sheetState) readConditionalFormatting(dec *xml.Decoder, sh *model.Shee
 	return nil
 }
 
-func (st *sheetState) readCfRules(dec *xml.Decoder, refs []string) ([]*model.ConditionalFormat, error) {
+func (st *sheetState) readCfRules(d *quickxml.Dec, refs []string) ([]*model.ConditionalFormat, error) {
 	var out []*model.ConditionalFormat
 	for {
-		tok, err := dec.Token()
+		op, err := d.Next()
 		if err != nil {
-			return out, wrapDecodeError(err)
+			return out, wrapQ(err)
 		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			if t.Name.Local == "conditionalFormatting" {
+		switch op {
+		case quickxml.OpEnd:
+			if string(d.Name()) == "conditionalFormatting" {
 				return out, nil
 			}
-		case xml.StartElement:
-			if t.Name.Local != "cfRule" {
+		case quickxml.OpStart:
+			name := string(d.Name())
+			if name != "cfRule" {
 				// 直接挂在块下的 colorScale/dataBar/iconSet 需要专用结构，
 				// 模型只记下它们存在过。
-				st.markRaw("conditional formatting variant <" + t.Name.Local + ">")
+				st.markRaw("conditional formatting variant <" + name + ">")
 				out = append(out, &model.ConditionalFormat{
-					Type:  condTypes[t.Name.Local],
+					Type:  condTypes[name],
 					Sqref: refs,
 				})
-				if err := skipElement(dec); err != nil {
+				if err := skipElementQ(d); err != nil {
 					return out, err
 				}
 				continue
 			}
-			cf, err := st.readCfRule(dec, t, refs)
+			cf, err := st.readCfRule(d, refs)
 			if err != nil {
 				return out, err
 			}
@@ -307,15 +311,16 @@ func (st *sheetState) readCfRules(dec *xml.Decoder, refs []string) ([]*model.Con
 	}
 }
 
-func (st *sheetState) readCfRule(dec *xml.Decoder, start xml.StartElement, refs []string) (*model.ConditionalFormat, error) {
-	typ := attrString(start, "type", "")
+func (st *sheetState) readCfRule(d *quickxml.Dec, refs []string) (*model.ConditionalFormat, error) {
+	start := attrMapOf(d)
+	typ := start.str("type", "")
 	cf := &model.ConditionalFormat{
 		Type:     condTypes[typ],
-		Operator: validationOps[attrString(start, "operator", "")],
-		Priority: attrInt(start, "priority", 0),
+		Operator: validationOps[start.str("operator", "")],
+		Priority: start.integer("priority", 0),
 		Sqref:    refs,
 	}
-	if id, ok := attr(start, "dxfId"); ok {
+	if id, ok := start["dxfId"]; ok {
 		if n, valid := parseInt(id); valid && n >= 0 {
 			sid, found := st.styles().DxfID(uint32(n))
 			if !found {
@@ -331,32 +336,32 @@ func (st *sheetState) readCfRule(dec *xml.Decoder, start xml.StartElement, refs 
 		st.markRaw("conditional formatting type " + typ)
 	}
 
+	var scratch []byte
 	for {
-		tok, err := dec.Token()
+		op, err := d.Next()
 		if err != nil {
-			return cf, wrapDecodeError(err)
+			return cf, wrapQ(err)
 		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			if t.Name.Local == "cfRule" {
+		switch op {
+		case quickxml.OpEnd:
+			if string(d.Name()) == "cfRule" {
 				return cf, nil
 			}
-		case xml.StartElement:
-			switch t.Name.Local {
+		case quickxml.OpStart:
+			switch string(d.Name()) {
 			case "formula":
-				text, err := textUntil(dec)
-				if err != nil {
+				if err := textUntilQ(d, &scratch); err != nil {
 					return cf, err
 				}
-				cf.Formula = append(cf.Formula, strings.TrimSpace(text))
+				cf.Formula = append(cf.Formula, strings.TrimSpace(string(scratch)))
 			case "extLst":
 				st.markRaw("extended conditional formatting rule")
-				if err := skipElement(dec); err != nil {
+				if err := skipElementQ(d); err != nil {
 					return cf, err
 				}
 			default:
 				// 规则内的 color/icon 子结构由上面的 markRaw 覆盖。
-				if err := skipElement(dec); err != nil {
+				if err := skipElementQ(d); err != nil {
 					return cf, err
 				}
 			}
@@ -368,15 +373,17 @@ func (st *sheetState) readCfRule(dec *xml.Decoder, start xml.StartElement, refs 
 //
 // model.AutoFilter.Ref 保存原样文本：筛选范围可以带表名，
 // 展开成 Range 反而丢掉那部分信息。
-func (st *sheetState) readAutoFilter(dec *xml.Decoder, sh *model.Sheet, start xml.StartElement) error {
-	af := &model.AutoFilter{Ref: attrString(start, "ref", "")}
-	if v, ok := attr(start, "ref"); ok && strings.Contains(v, "!") {
+func (st *sheetState) readAutoFilter(d *quickxml.Dec, sh *model.Sheet) error {
+	start := attrMapOf(d)
+	af := &model.AutoFilter{Ref: start.str("ref", "")}
+	if v, ok := start["ref"]; ok && strings.Contains(v, "!") {
 		st.opt.Notes.Addf("auto filter ref %q spans sheets, kept as text", truncText(v, 32))
 	}
-	err := forEachChild(dec, "autoFilter", func(child xml.StartElement) error {
-		switch child.Name.Local {
+	err := forEachChildQ(d, "autoFilter", func() error {
+		name := string(d.Name())
+		switch name {
 		case "filterColumn":
-			col, err := st.readFilterColumn(dec, child)
+			col, err := st.readFilterColumn(d)
 			if err != nil {
 				return err
 			}
@@ -386,7 +393,7 @@ func (st *sheetState) readAutoFilter(dec *xml.Decoder, sh *model.Sheet, start xm
 			// 排序状态是一次性操作的结果，模型无处存放，保留原始部件。
 			st.markRaw("auto filter sort state")
 		}
-		return skipElement(dec)
+		return skipElementQ(d)
 	})
 	if err != nil {
 		return err
@@ -395,29 +402,31 @@ func (st *sheetState) readAutoFilter(dec *xml.Decoder, sh *model.Sheet, start xm
 	return nil
 }
 
-func (st *sheetState) readFilterColumn(dec *xml.Decoder, start xml.StartElement) (model.FilterColumn, error) {
-	col := model.FilterColumn{ColID: attrInt(start, "colId", 0)}
-	err := forEachChild(dec, "filterColumn", func(child xml.StartElement) error {
-		switch child.Name.Local {
+func (st *sheetState) readFilterColumn(d *quickxml.Dec) (model.FilterColumn, error) {
+	col := model.FilterColumn{ColID: attrIntQ(d, "colId", 0)}
+	err := forEachChildQ(d, "filterColumn", func() error {
+		name := string(d.Name())
+		switch name {
 		case "filters":
-			col.VisibleDrops = attrBool(child, "blank", false)
-			return eachChildAttrs(dec, "filters", func(f xml.StartElement) {
-				if f.Name.Local == "filter" {
-					col.Filters = append(col.Filters, attrString(f, "val", ""))
+			child := attrMapOf(d)
+			col.VisibleDrops = child.boolean("blank", false)
+			return eachChildAttrsQ(d, "filters", func(fName string, f attrMap) {
+				if fName == "filter" {
+					col.Filters = append(col.Filters, f.str("val", ""))
 				}
 			})
 		case "customFilters":
-			return eachChildAttrs(dec, "customFilters", func(f xml.StartElement) {
-				if f.Name.Local == "customFilter" {
-					col.CustomFilters = append(col.CustomFilters, attrString(f, "val", ""))
+			return eachChildAttrsQ(d, "customFilters", func(fName string, f attrMap) {
+				if fName == "customFilter" {
+					col.CustomFilters = append(col.CustomFilters, f.str("val", ""))
 				}
 			})
 		case "dynamicFilter":
-			col.DynamicFilter = attrString(child, "type", "")
+			col.DynamicFilter = attrMapOf(d).str("type", "")
 		case "top10", "colorFilter", "iconFilter", "extLst":
-			st.markRaw("filter variant <" + child.Name.Local + ">")
+			st.markRaw("filter variant <" + name + ">")
 		}
-		return skipElement(dec)
+		return skipElementQ(d)
 	})
 	return col, err
 }

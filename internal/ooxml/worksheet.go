@@ -1,14 +1,13 @@
 package ooxml
 
 import (
-	"bufio"
-	"encoding/xml"
 	"io"
 	"strconv"
 	"strings"
 
 	excelerr "github.com/ZY2012303834/excel/errors"
 	"github.com/ZY2012303834/excel/internal/opc"
+	"github.com/ZY2012303834/excel/internal/quickxml"
 	"github.com/ZY2012303834/excel/model"
 )
 
@@ -58,92 +57,96 @@ type SheetResult struct {
 //
 // 全程流式 token 处理：单个表可能有上百万行，任何"先 Unmarshal 成中间结构"
 // 的做法都会把整表搬进内存。
+//
+// 本部件走 internal/quickxml 字节级解码器（性能立项：encoding/xml 在
+// 百万行表上光空转就 7.2s）；同一 io.Reader 不能混用两套解码器，
+// 因此 worksheet 子树（page.go/sheetobjects.go）全部在 quickxml 栈上。
 func ParseWorksheet(r io.Reader, opt *SheetOptions) (*SheetResult, error) {
 	if opt == nil {
 		opt = &SheetOptions{}
 	}
-	dec := newDecoder(bufio.NewReader(r))
+	d := quickxml.New(r, 128<<10)
 	sh := model.NewSheet(opt.Name, opt.Index)
 	res := &SheetResult{Sheet: sh}
 
 	st := &sheetState{opt: opt}
 	for {
-		tok, err := dec.Token()
+		op, err := d.Next()
 		if err == io.EOF {
 			// 走到这里说明没读到 </worksheet>。正常文档会在下面
-			// 的 EndElement 分支直接返回，因此此处一律当截断处理：
+			// 的 OpEnd 分支直接返回，因此此处一律当截断处理：
 			// 当成正常结束会让表尾数据静默消失，报告里看不出来。
 			return nil, excelerr.Corrupted("worksheet part is truncated", nil)
 		}
 		if err != nil {
-			return nil, wrapDecodeError(err)
+			return nil, wrapQ(err)
 		}
-		if end, ok := tok.(xml.EndElement); ok && end.Name.Local == "worksheet" {
+		if op == quickxml.OpEnd && string(d.Name()) == "worksheet" {
 			res.NeedsRawPart = res.NeedsRawPart || st.needsRaw
 			return res, nil
 		}
-		start, ok := tok.(xml.StartElement)
-		if !ok {
+		if op != quickxml.OpStart {
 			continue
 		}
+		name := string(d.Name())
 		handled := true
-		switch start.Name.Local {
+		switch name {
 		case "worksheet":
 			// 根元素本身必须放行，否则它的子元素一个也读不到。
 		case "dimension":
-			readDimension(sh, start, st)
+			readDimension(sh, d, st)
 		case "sheetPr":
-			if err := st.readSheetPr(dec, start, sh); err != nil {
+			if err := st.readSheetPr(d, sh); err != nil {
 				return nil, err
 			}
 		case "sheetViews":
-			if err := st.readSheetViews(dec, sh); err != nil {
+			if err := st.readSheetViews(d, sh); err != nil {
 				return nil, err
 			}
 		case "cols":
-			if err := st.readCols(dec, sh); err != nil {
+			if err := st.readCols(d, sh); err != nil {
 				return nil, err
 			}
 		case "sheetData":
-			if err := st.readSheetData(dec, sh); err != nil {
+			if err := st.readSheetData(d, sh); err != nil {
 				return nil, err
 			}
 		case "sheetFormatPr":
-			st.readSheetFormat(sh, start)
+			st.readSheetFormat(sh, attrMapOf(d))
 		case "sheetProtection":
-			sh.Protection = readSheetProtection(st, start)
+			sh.Protection = st.readSheetProtection(attrMapOf(d))
 		case "printOptions":
-			st.readPrintOptions(sh, start)
+			st.readPrintOptions(sh, attrMapOf(d))
 		case "pageMargins":
-			st.readPageMargins(sh, start)
+			st.readPageMargins(sh, attrMapOf(d))
 		case "pageSetup":
-			st.readPageSetup(sh, start)
+			st.readPageSetup(sh, attrMapOf(d))
 		case "headerFooter":
-			if err := st.readHeaderFooter(dec, sh, start); err != nil {
+			if err := st.readHeaderFooter(d, sh); err != nil {
 				return nil, err
 			}
 		case "rowBreaks", "colBreaks":
-			if err := st.readBreaks(dec, sh, start.Name.Local); err != nil {
+			if err := st.readBreaks(d, sh, name); err != nil {
 				return nil, err
 			}
 		case "mergeCells":
-			if err := st.readMergeCells(dec, sh); err != nil {
+			if err := st.readMergeCells(d, sh); err != nil {
 				return nil, err
 			}
 		case "hyperlinks":
-			if err := st.readHyperlinks(dec, sh); err != nil {
+			if err := st.readHyperlinks(d, sh); err != nil {
 				return nil, err
 			}
 		case "dataValidations":
-			if err := st.readDataValidations(dec, sh); err != nil {
+			if err := st.readDataValidations(d, sh); err != nil {
 				return nil, err
 			}
 		case "conditionalFormatting":
-			if err := st.readConditionalFormatting(dec, sh, start); err != nil {
+			if err := st.readConditionalFormatting(d, sh); err != nil {
 				return nil, err
 			}
 		case "autoFilter":
-			if err := st.readAutoFilter(dec, sh, start); err != nil {
+			if err := st.readAutoFilter(d, sh); err != nil {
 				return nil, err
 			}
 		case "sortState", "dataConsolidate", "pivotTables", "extLst", "smartTags",
@@ -155,12 +158,12 @@ func ParseWorksheet(r io.Reader, opt *SheetOptions) (*SheetResult, error) {
 			// 其中 extLst 与图形类结构一定含未映射信息，标记需要保留原始部件。
 			// 打印与分页设置不在此列：它们已进模型（见 page.go），
 			// 重建时由写侧负责吐回来。
-			switch start.Name.Local {
+			switch name {
 			case "extLst", "drawing", "legacyDrawing", "legacyDrawingHF", "picture",
 				"oleObjects", "controls", "pivotTables", "tableParts", "smartTags":
 				res.NeedsRawPart = true
 			}
-			if err := skipElement(dec); err != nil {
+			if err := skipElementQ(d); err != nil {
 				return nil, err
 			}
 		default:
@@ -169,8 +172,8 @@ func ParseWorksheet(r io.Reader, opt *SheetOptions) (*SheetResult, error) {
 		if !handled {
 			// 出现本层不认识的元素：不能假定它无意义，标记保留原始部件。
 			res.NeedsRawPart = true
-			opt.Notes.Addf("worksheet %q has unsupported element <%s>, part kept verbatim", opt.Name, start.Name.Local)
-			if err := skipElement(dec); err != nil {
+			opt.Notes.Addf("worksheet %q has unsupported element <%s>, part kept verbatim", opt.Name, name)
+			if err := skipElementQ(d); err != nil {
 				return nil, err
 			}
 		}
@@ -194,6 +197,10 @@ type sheetState struct {
 	// richInline 去重"内联字符串带字符级格式"这一类警告：
 	// 它是一个表级事实，按格报会让几十个格子刷成几十条同样的话。
 	richInline bool
+
+	// cellScr 是 <v>/<f> 文本的复用缓冲：热路径每格不再新建 []byte，
+	// 只在首次撞容量时分配，后续 [:0] 重用（textUntilQ 从 *buf[:0] 起步）。
+	cellScr []byte
 }
 
 // markRaw 记录一个无法映射的构造，并给出可读的原因。
@@ -220,9 +227,9 @@ func (st *sheetState) styleID(xf uint32) uint32 {
 //
 // 该属性不可信：Excel 有时写成 A1，有时残留旧范围。因此这里只当作初值，
 // 后续每个单元格仍会按需扩张，最终维度取两者并集。
-func readDimension(sh *model.Sheet, start xml.StartElement, st *sheetState) {
-	ref, ok := attr(start, "ref")
-	if !ok || strings.TrimSpace(ref) == "" {
+func readDimension(sh *model.Sheet, d *quickxml.Dec, st *sheetState) {
+	ref := attrStringQ(d, "ref", "")
+	if strings.TrimSpace(ref) == "" {
 		return
 	}
 	r, ok := parseRangeLoose(ref)
@@ -269,14 +276,14 @@ func paneState(s string) uint8 {
 	return model.PaneFrozen
 }
 
-func (st *sheetState) readCols(dec *xml.Decoder, sh *model.Sheet) error {
-	return eachChildAttrs(dec, "cols", func(child xml.StartElement) {
-		if child.Name.Local != "col" {
+func (st *sheetState) readCols(d *quickxml.Dec, sh *model.Sheet) error {
+	return eachChildAttrsQ(d, "cols", func(name string, child attrMap) {
+		if name != "col" {
 			return
 		}
 		// min/max 是 1-based 且含端点。
-		min := attrInt(child, "min", 1)
-		max := attrInt(child, "max", min)
+		min := child.integer("min", 1)
+		max := child.integer("max", min)
 		if min < 1 {
 			min = 1
 		}
@@ -286,13 +293,13 @@ func (st *sheetState) readCols(dec *xml.Decoder, sh *model.Sheet) error {
 		info := model.ColumnInfo{
 			Min:          min - 1,
 			Max:          max - 1,
-			Width:        attrFloat(child, "width", 0),
-			CustomWidth:  attrBool(child, "customWidth", false),
-			Hidden:       attrBool(child, "hidden", false),
-			OutlineLevel: attrInt(child, "outlineLevel", 0),
-			BestFit:      attrBool(child, "bestFit", false),
+			Width:        child.floaty("width", 0),
+			CustomWidth:  child.boolean("customWidth", false),
+			Hidden:       child.boolean("hidden", false),
+			OutlineLevel: child.integer("outlineLevel", 0),
+			BestFit:      child.boolean("bestFit", false),
 		}
-		if v, ok := attr(child, "style"); ok {
+		if v, ok := child["style"]; ok {
 			if n, valid := parseInt(v); valid && n >= 0 {
 				info.StyleID = st.styleID(uint32(n))
 			}
@@ -304,26 +311,26 @@ func (st *sheetState) readCols(dec *xml.Decoder, sh *model.Sheet) error {
 }
 
 // readSheetData 遍历 <sheetData> 下的行。
-func (st *sheetState) readSheetData(dec *xml.Decoder, sh *model.Sheet) error {
+func (st *sheetState) readSheetData(d *quickxml.Dec, sh *model.Sheet) error {
 	st.nextRow = 0
 	for {
-		tok, err := dec.Token()
+		op, err := d.Next()
 		if err != nil {
-			return wrapDecodeError(err)
+			return wrapQ(err)
 		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			if t.Name.Local == "sheetData" {
+		switch op {
+		case quickxml.OpEnd:
+			if string(d.Name()) == "sheetData" {
 				return nil
 			}
-		case xml.StartElement:
-			if t.Name.Local != "row" {
-				if err := skipElement(dec); err != nil {
+		case quickxml.OpStart:
+			if string(d.Name()) != "row" {
+				if err := skipElementQ(d); err != nil {
 					return err
 				}
 				continue
 			}
-			if err := st.readRow(dec, sh, t); err != nil {
+			if err := st.readRow(d, sh); err != nil {
 				return err
 			}
 		}
@@ -331,42 +338,45 @@ func (st *sheetState) readSheetData(dec *xml.Decoder, sh *model.Sheet) error {
 }
 
 // readRow 解析一行，并在该行确实携带信息时才登记进 Sheet。
-func (st *sheetState) readRow(dec *xml.Decoder, sh *model.Sheet, start xml.StartElement) error {
+//
+// 热路径：r 属性字节直解行号，ht/s/customHeight/hidden/outlineLevel 在
+// OpStart 即刻取值转本地类型，不跨事件保留切片。
+func (st *sheetState) readRow(d *quickxml.Dec, sh *model.Sheet) error {
 	idx := st.nextRow
-	if v, ok := attr(start, "r"); ok {
-		if n, valid := parseInt(v); valid {
+	if v := d.Attr("r"); v != nil {
+		if n, valid := parseIntBytes(v); valid {
 			idx = n - 1
 		} else {
-			st.opt.Notes.Addf("ignore invalid row number %q", truncText(v, 16))
+			st.opt.Notes.Addf("ignore invalid row number %q", truncText(string(v), 16))
 		}
 	}
 	if idx < 0 || idx > model.MaxRowIndex {
 		st.opt.Notes.Addf("row %d out of range, skipped", idx+1)
 		st.nextRow = 0
-		return skipElement(dec)
+		return skipElementQ(d)
 	}
 
 	row := model.NewRow(idx)
-	row.Height = attrFloat(start, "ht", 0)
-	row.CustomHeight = attrBool(start, "customHeight", false)
-	row.Hidden = attrBool(start, "hidden", false)
-	row.OutlineLevel = attrInt(start, "outlineLevel", 0)
+	row.Height = attrFloatQ(d, "ht", 0)
+	row.CustomHeight = attrBoolQ(d, "customHeight", false)
+	row.Hidden = attrBoolQ(d, "hidden", false)
+	row.OutlineLevel = attrIntQ(d, "outlineLevel", 0)
 	// customFormat 决定行上的 s 是否真的作用于新单元格：
 	// 没有它时 Excel 也会写 s（来自默认行样式），照搬会给整表加错格式。
-	if attrBool(start, "customFormat", false) {
-		row.StyleID = st.styleID(attrUint(start, "s", 0))
+	if attrBoolQ(d, "customFormat", false) {
+		row.StyleID = st.styleID(attrUintQ(d, "s", 0))
 	}
 	carries := row.CustomHeight || row.Hidden || row.OutlineLevel > 0 || row.StyleID != 0
 
 	nextCol := 0
 	for {
-		tok, err := dec.Token()
+		op, err := d.Next()
 		if err != nil {
-			return wrapDecodeError(err)
+			return wrapQ(err)
 		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			if t.Name.Local == "row" {
+		switch op {
+		case quickxml.OpEnd:
+			if string(d.Name()) == "row" {
 				if carries {
 					if err := sh.Rows.SetRow(idx, row); err != nil {
 						return err
@@ -375,15 +385,15 @@ func (st *sheetState) readRow(dec *xml.Decoder, sh *model.Sheet, start xml.Start
 				st.nextRow = idx + 1
 				return nil
 			}
-		case xml.StartElement:
-			if t.Name.Local != "c" {
+		case quickxml.OpStart:
+			if string(d.Name()) != "c" {
 				// <spans> 之类只是提示，直接跳过。
-				if err := skipElement(dec); err != nil {
+				if err := skipElementQ(d); err != nil {
 					return err
 				}
 				continue
 			}
-			c, consumed, err := st.readCell(dec, t, idx, nextCol)
+			c, consumed, err := st.readCell(d, idx, nextCol)
 			if err != nil {
 				return err
 			}
@@ -392,7 +402,15 @@ func (st *sheetState) readRow(dec *xml.Decoder, sh *model.Sheet, start xml.Start
 				continue
 			}
 			carries = true
-			row.SetCell(c.Col, c)
+			// Excel 按列升序写出同行单元格：命中“下一格正好接在末尾”时直接
+			// append，避开 model.Row.SetCell 对递增列逐格 make+copy 的 O(width²) 重分配。
+			// 断列/乱序时退回 SetCell（它会自行按需扩容并回写坐标）。
+			if c.Col == len(row.Cells) {
+				c.Row = idx
+				row.Cells = append(row.Cells, c)
+			} else {
+				row.SetCell(c.Col, c)
+			}
 			// 不再调 sh.SetCell：那会为每个格子往一个“注定被行末覆盖的
 			// 占位行”上追加（每行多一次 NewRow + 每格多一次无效写入），
 			// 并把 SetRow 调用翻倍放大扩容成本。行的注册留到行末统一 SetRow 一次，
@@ -410,38 +428,41 @@ func (st *sheetState) readRow(dec *xml.Decoder, sh *model.Sheet, start xml.Start
 //
 // 返回 nil 表示该格确实空无一物（无值、无公式、无格式），不必登记。
 // consumed 是下一列的列号，供 r 属性缺省时的连续推断使用。
-func (st *sheetState) readCell(dec *xml.Decoder, start xml.StartElement, row, nextCol int) (*model.Cell, int, error) {
+func (st *sheetState) readCell(d *quickxml.Dec, row, nextCol int) (*model.Cell, int, error) {
 	col := nextCol
-	if ref, ok := attr(start, "r"); ok && strings.TrimSpace(ref) != "" {
-		pos, err := model.ParseCellRef(ref)
-		if err != nil {
-			st.opt.Notes.Addf("ignore cell with invalid reference %q", truncText(ref, 24))
-			return nil, nextCol, skipElement(dec)
+	if ref := d.Attr("r"); ref != nil && !allSpace(ref) {
+		r, c, ok := parseCellRefQ(ref)
+		if !ok {
+			st.opt.Notes.Addf("ignore cell with invalid reference %q", truncText(string(ref), 24))
+			return nil, nextCol, skipElementQ(d)
 		}
-		col = pos.Col
-		if pos.Row != row {
+		col = c
+		if r != row {
 			// 行号与外层 <row r> 不符：以 r 属性为准，但记一条警告。
-			st.opt.Notes.Addf("cell %s is inside row %d, cell reference wins", truncText(ref, 24), row+1)
+			st.opt.Notes.Addf("cell %s is inside row %d, cell reference wins", truncText(string(ref), 24), row+1)
 		}
 	}
 	consumed := col + 1
 	if col < 0 || col > model.MaxColIndex {
 		st.opt.Notes.Addf("column %d out of range, cell skipped", col+1)
-		return nil, nextCol, skipElement(dec)
+		return nil, nextCol, skipElementQ(d)
 	}
 
 	c := &model.Cell{Row: row, Col: col}
-	c.StyleID = st.styleID(attrUint(start, "s", 0))
+	c.StyleID = st.styleID(attrUintQ(d, "s", 0))
+	// t 属性按首字节分派，避开 string 分配；仅在确实读到 <v>/<is> 时才写入 raw，
+	// 以保持旧行为：一个带 t 但内容空的格仍回落到数字/空白口径。
+	typ := cellTypeFromAttr(d.Attr("t"))
 
 	var raw cellRaw
 	for {
-		tok, err := dec.Token()
+		op, err := d.Next()
 		if err != nil {
-			return nil, consumed, wrapDecodeError(err)
+			return nil, consumed, wrapQ(err)
 		}
-		switch t := tok.(type) {
-		case xml.EndElement:
-			if t.Name.Local == "c" {
+		switch op {
+		case quickxml.OpEnd:
+			if string(d.Name()) == "c" {
 				st.applyCellValue(c, raw)
 				if c.Kind == model.CellBlank && c.StyleID == 0 && c.Formula == nil {
 					// 完全空的默认格式格：登记它只会让稀疏表膨胀。
@@ -449,22 +470,27 @@ func (st *sheetState) readCell(dec *xml.Decoder, start xml.StartElement, row, ne
 				}
 				return c, consumed, nil
 			}
-		case xml.StartElement:
-			switch t.Name.Local {
+		case quickxml.OpStart:
+			switch string(d.Name()) {
 			case "v":
-				raw.value, err = textUntil(dec)
-				if err != nil {
+				if err := textUntilQ(d, &st.cellScr); err != nil {
 					return nil, consumed, err
 				}
-				raw.typ = attrString(start, "t", "n")
+				raw.value = string(st.cellScr)
+				raw.typ = typ
 			case "f":
-				raw.expr, err = textUntil(dec)
-				if err != nil {
+				// f 属性必须在读文本前抽好：textUntilQ 会推过事件期。
+				raw.fSharedID = attrIntQ(d, "si", -1)
+				raw.fRef = attrStringQ(d, "ref", "")
+				raw.fT = attrStringQ(d, "t", "")
+				raw.fArray = attrBoolQ(d, "a", false)
+				if err := textUntilQ(d, &st.cellScr); err != nil {
 					return nil, consumed, err
 				}
-				raw.formulaEl, raw.hasFormula = t, true
+				raw.expr = string(st.cellScr)
+				raw.hasFormula = true
 			case "is":
-				text, runs, rerr := readInlineStr(dec)
+				text, runs, rerr := readInlineStr(d)
 				if rerr != nil {
 					return nil, consumed, rerr
 				}
@@ -476,10 +502,10 @@ func (st *sheetState) readCell(dec *xml.Decoder, start xml.StartElement, row, ne
 					st.richInline = true
 					st.markRaw("inline strings built from character runs")
 				}
-				raw.typ = attrString(start, "t", "n")
+				raw.typ = typ
 			default:
 				// <dm>/<vm>/<ph> 是富数据与注音索引，模型无处存放。
-				if err := skipElement(dec); err != nil {
+				if err := skipElementQ(d); err != nil {
 					return nil, consumed, err
 				}
 			}
@@ -489,16 +515,20 @@ func (st *sheetState) readCell(dec *xml.Decoder, start xml.StartElement, row, ne
 
 // cellRaw 是一个 <c> 内读到的原始片段，解释推迟到读到结束标签之后。
 // 用一个结构体而不是八个位置参数：布尔与字符串混排时调用点几乎无法目检。
+// 公式属性在 <f> OpStart 即刻抽成本地字段（事件切片不存活到下次 Next）。
 type cellRaw struct {
-	// typ 是 t 属性，缺省即 "n"（数字）。只在确实读到值时赋值。
-	typ string
+	// typ 是 t 属性枚举，缺省 cellNumber（数字）。只在确实读到值时赋值。
+	typ uint8
 
 	value  string // <v> 文本
 	inline string // <is> 拼接后的文本
 
-	formulaEl  xml.StartElement
-	expr       string
 	hasFormula bool
+	expr       string
+	fSharedID  int
+	fRef       string
+	fT         string
+	fArray     bool
 }
 
 // applyCellValue 把 <v>/<is> 的文本按 t 属性解释为统一值，并挂上公式。
@@ -508,12 +538,8 @@ type cellRaw struct {
 func (st *sheetState) applyCellValue(c *model.Cell, raw cellRaw) {
 	// 数值同时把文件里的原文留在 Value.Text：写回时可直接按原文输出，
 	// 避开 float64 格式化带来的末位差异。
-	typ := raw.typ
-	if typ == "" {
-		typ = "n"
-	}
-	switch typ {
-	case "s":
+	switch raw.typ {
+	case cellSharedStr:
 		n, ok := parseInt(raw.value)
 		s, found := st.opt.Strings.Get(n)
 		switch {
@@ -527,22 +553,22 @@ func (st *sheetState) applyCellValue(c *model.Cell, raw cellRaw) {
 			c.Value = model.StringVal(s)
 		}
 		c.Kind = model.CellString
-	case "str":
+	case cellStr:
 		c.Value = model.StringVal(raw.value)
 		c.Kind = model.CellString
-	case "inlineStr":
+	case cellInlineStr:
 		c.Value = model.StringVal(raw.inline)
 		c.Kind = model.CellString
-	case "b":
+	case cellBool:
 		c.Value = model.BoolVal(onBool(raw.value))
 		c.Kind = model.CellBoolean
-	case "e":
+	case cellError:
 		text := strings.TrimSpace(raw.value)
 		e, _ := model.ParseCellErr(text)
 		// Text 保留文件原样写法，未知错误码因此不会变成空串。
 		c.Value = model.CellValue{Kind: model.CellError, Err: e, Text: text}
 		c.Kind = model.CellError
-	case "d":
+	case cellDate:
 		text := strings.TrimSpace(raw.value)
 		t := parseW3CDTF(text)
 		if t.IsZero() {
@@ -554,7 +580,7 @@ func (st *sheetState) applyCellValue(c *model.Cell, raw cellRaw) {
 		c.Value = model.NumberVal(model.TimeToSerial(t, st.opt.DateSystem))
 		c.Value.Text = text
 		c.Kind = model.CellNumber
-	default: // "n" 及未知类型
+	default: // cellNumber 及未知类型
 		text := strings.TrimSpace(raw.value)
 		if text == "" {
 			c.Kind = model.CellBlank
@@ -574,7 +600,7 @@ func (st *sheetState) applyCellValue(c *model.Cell, raw cellRaw) {
 	}
 
 	if raw.hasFormula {
-		c.Formula = st.readFormula(raw.formulaEl, raw.expr, c.Value)
+		c.Formula = st.readFormula(raw, c.Value)
 	}
 }
 
@@ -583,19 +609,19 @@ func (st *sheetState) applyCellValue(c *model.Cell, raw cellRaw) {
 // 共享公式的从属格只记录 si，不推导表达式：按偏移量重写主公式里的每个引用
 // 属于 internal/formula 的职责（§12 定为数月级），阶段 2 先保证缓存值与
 // 主公式准确，并把这一点写进 Workbook.Warnings。
-func (st *sheetState) readFormula(fStart xml.StartElement, expr string, cached model.CellValue) *model.Formula {
+func (st *sheetState) readFormula(raw cellRaw, cached model.CellValue) *model.Formula {
 	f := &model.Formula{
-		SharedID: attrInt(fStart, "si", -1),
-		Ref:      attrString(fStart, "ref", ""),
+		SharedID: raw.fSharedID,
+		Ref:      raw.fRef,
 		Cached:   cached,
 		HasCache: cached.Kind != model.CellBlank,
 	}
-	text := strings.TrimSpace(expr)
+	text := strings.TrimSpace(raw.expr)
 	// _xlfn. 前缀原样保留：去掉它会让写回的文件在新版 Excel 里显示正常但
 	// 语义改变，而 §6.4 的"剥离-回写"依赖 internal/formula 的函数表，尚未实现。
 	f.Expression = strings.TrimPrefix(text, "=")
 
-	switch strings.ToLower(attrString(fStart, "t", "")) {
+	switch strings.ToLower(raw.fT) {
 	case "shared":
 		if text == "" {
 			f.Kind = model.FormulaSharedSlave
@@ -609,7 +635,7 @@ func (st *sheetState) readFormula(fStart xml.StartElement, expr string, cached m
 	default:
 		f.Kind = model.FormulaNormal
 		// 新版 Excel 用 <f a="1"> 标记动态数组公式，与 t="array" 互斥。
-		if attrBool(fStart, "a", false) {
+		if raw.fArray {
 			f.Kind = model.FormulaArray
 		}
 	}
@@ -619,14 +645,117 @@ func (st *sheetState) readFormula(fStart xml.StartElement, expr string, cached m
 }
 
 // readInlineStr 收集 <is> 内的全部文本，并回传富文本段数。
-// 调用前刚读完 <is> 开始标签；富文本的拼接规则见 collectTextRuns。
-func readInlineStr(dec *xml.Decoder) (string, int, error) {
+// 调用前刚读完 <is> 开始标签；富文本的拼接规则见 collectTextRunsQ。
+func readInlineStr(d *quickxml.Dec) (string, int, error) {
 	var b strings.Builder
-	runs, err := collectTextRuns(dec, &b, "is")
+	runs, err := collectTextRunsQ(d, &b, "is")
 	if err != nil {
 		return "", runs, err
 	}
 	return b.String(), runs, nil
+}
+
+// cellType 是 <c> 上 t 属性的枚举，避开每格一次 string 分配。
+// 未知取值一律归 cellNumber，与旧实现的 default 分支口径一致。
+const (
+	cellNumber uint8 = iota
+	cellSharedStr
+	cellStr
+	cellInlineStr
+	cellBool
+	cellError
+	cellDate
+)
+
+// cellTypeFromAttr 按首字节分派 t 属性：单字节比 's'/'n'/'b'/'e'/'d'，
+// 'str'/'inlineStr' 比长度再比内容。缺失（nil）按数字。
+func cellTypeFromAttr(b []byte) uint8 {
+	switch len(b) {
+	case 0:
+		return cellNumber
+	case 1:
+		switch b[0] {
+		case 's':
+			return cellSharedStr
+		case 'b':
+			return cellBool
+		case 'e':
+			return cellError
+		case 'd':
+			return cellDate
+		default: // 'n' 及未知单字节
+			return cellNumber
+		}
+	case 3:
+		if b[0] == 's' && b[1] == 't' && b[2] == 'r' {
+			return cellStr
+		}
+	case 9:
+		if string(b) == "inlineStr" {
+			return cellInlineStr
+		}
+	}
+	return cellNumber
+}
+
+// allSpace 报告字节片段是否全为空白（含空片段）。
+func allSpace(b []byte) bool {
+	for _, c := range b {
+		if !isSpaceByte(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseCellRefQ 从字节直接解 "B123"/"$AB$12" 为 0-based 行、列，不走 model.ParseCellRef
+// 的字符串分配。语义对齐 splitRef + checkPos：非法或越界返回 ok=false。
+func parseCellRefQ(b []byte) (row, col int, ok bool) {
+	i, j := 0, len(b)
+	for i < j && isSpaceByte(b[i]) {
+		i++
+	}
+	for j > i && isSpaceByte(b[j-1]) {
+		j--
+	}
+	if i == j {
+		return 0, 0, false
+	}
+	// 列：跳过 $ 后累加大写字母（大小写归一）。
+	colAcc := 0
+	letters := 0
+	for i < j {
+		c := b[i]
+		if c == '$' {
+			i++
+			continue
+		}
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c < 'A' || c > 'Z' {
+			break
+		}
+		colAcc = colAcc*26 + int(c-'A') + 1
+		if colAcc > model.MaxColIndex+1 {
+			return 0, 0, false
+		}
+		letters++
+		i++
+	}
+	if letters == 0 || i == j {
+		return 0, 0, false
+	}
+	// 行：可带前导 $，其余必须为数字。
+	rawRow := b[i:j]
+	if rawRow[0] == '$' {
+		rawRow = rawRow[1:]
+	}
+	n, valid := parseIntBytes(rawRow)
+	if !valid || n < 1 || n > model.MaxRowIndex+1 {
+		return 0, 0, false
+	}
+	return n - 1, colAcc - 1, true
 }
 
 // readSheetProtection 读取 <sheetProtection>。
@@ -637,29 +766,29 @@ func readInlineStr(dec *xml.Decoder) (string, int, error) {
 // 回落值必须照抄 schema 的 default：formatCells 一类八项的默认是 true，
 // 即"没写就是禁止"。按 false 回落会让只写 sheet="1" 的简写文件读成
 // 全部放行，再写回时就是一句显式的 0 —— 用户的表保护被解掉了且不报错。
-func readSheetProtection(st *sheetState, start xml.StartElement) *model.SheetProtection {
+func (st *sheetState) readSheetProtection(start attrMap) *model.SheetProtection {
 	// sheet 的 schema 默认值是 false，但元素在场就说明作者有意保护这张表，
 	// 按 false 回落会让不带 sheet 属性的写法整体读成未保护，与直觉相反。
-	if !attrBool(start, "sheet", true) {
+	if !start.boolean("sheet", true) {
 		return nil
 	}
-	pw, hasPw := attr(start, "password")
+	pw, hasPw := start["password"]
 	p := &model.SheetProtection{
-		Scenario:         attrBool(start, "scenarios", false),
-		Object:           attrBool(start, "objects", false),
-		FormatCells:      attrBool(start, "formatCells", true),
-		FormatColumns:    attrBool(start, "formatColumns", true),
-		FormatRows:       attrBool(start, "formatRows", true),
-		InsertColumns:    attrBool(start, "insertColumns", true),
-		InsertRows:       attrBool(start, "insertRows", true),
-		DeleteColumns:    attrBool(start, "deleteColumns", true),
-		DeleteRows:       attrBool(start, "deleteRows", true),
-		SelectLocked:     attrBool(start, "selectLockedCells", false),
-		SelectUnlocked:   attrBool(start, "selectUnlockedCells", false),
-		Sort:             attrBool(start, "sort", false),
-		AutoFilter:       attrBool(start, "autoFilter", false),
-		PivotTables:      attrBool(start, "pivotTables", false),
-		InsertHyperlinks: attrBool(start, "insertHyperlinks", true),
+		Scenario:         start.boolean("scenarios", false),
+		Object:           start.boolean("objects", false),
+		FormatCells:      start.boolean("formatCells", true),
+		FormatColumns:    start.boolean("formatColumns", true),
+		FormatRows:       start.boolean("formatRows", true),
+		InsertColumns:    start.boolean("insertColumns", true),
+		InsertRows:       start.boolean("insertRows", true),
+		DeleteColumns:    start.boolean("deleteColumns", true),
+		DeleteRows:       start.boolean("deleteRows", true),
+		SelectLocked:     start.boolean("selectLockedCells", false),
+		SelectUnlocked:   start.boolean("selectUnlockedCells", false),
+		Sort:             start.boolean("sort", false),
+		AutoFilter:       start.boolean("autoFilter", false),
+		PivotTables:      start.boolean("pivotTables", false),
+		InsertHyperlinks: start.boolean("insertHyperlinks", true),
 	}
 	if hasPw && strings.TrimSpace(pw) != "" {
 		p.PasswordSet = true
@@ -670,15 +799,16 @@ func readSheetProtection(st *sheetState, start xml.StartElement) *model.SheetPro
 	// 剩下的属性一律说明模型接不下：新版 Excel 的 SHA 口令四件套
 	// （algorithmName/hash/saltValue/spinCount）与 futureFeature 开关都在此列。
 	// 不标原字节，重建时就会把用户的保护换成另一套规则甚至完全解掉。
-	for _, a := range start.Attr {
-		switch a.Name.Local {
+	// 白名单口径与旧实现逐字一致；keysOf 排序后遍历，保证报告可重现。
+	for _, name := range keysOf(start) {
+		switch name {
 		case "sheet", "password", "scenarios", "objects",
 			"formatCells", "formatColumns", "formatRows",
 			"insertColumns", "insertRows", "insertHyperlinks",
 			"deleteColumns", "deleteRows",
 			"selectLockedCells", "selectUnlockedCells", "sort", "autoFilter", "pivotTables":
 		default:
-			st.markRaw("sheetProtection @" + a.Name.Local)
+			st.markRaw("sheetProtection @" + name)
 		}
 	}
 	return p

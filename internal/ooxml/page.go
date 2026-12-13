@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ZY2012303834/excel/internal/opc"
+	"github.com/ZY2012303834/excel/internal/quickxml"
 	"github.com/ZY2012303834/excel/model"
 )
 
@@ -14,14 +15,18 @@ import (
 // rowBreaks/colBreaks。
 //
 // 这批元素过去只被 skipElement 跳过。改口径的理由在读侧撑不住：worksheet
-// 属于"重建会丢东西"的部件，用户只要改一个格子，整份 XML 就得由模型重写，
+// 属于“重建会丢东西”的部件，用户只要改一个格子，整份 XML 就得由模型重写，
 // 那时没读进来的打印排版会连着一起消失，而文件各处都不会报错。
 // 与其让用户的数据被一次静默的排版回退陪着，不如在读取时就存进模型。
+//
+// 本文件的元素读取全部在 quickxml 热栈上（worksheet 部件整体切过），
+// 属性以 attrMap 字典交接；冷部件那一套见 decoder.go。
 
 // attrsOf 把开始标签上的属性收进一份可消费的副本。
 //
 // 配合 take 使用，含义是"已知属性落到字段里，剩下的原样带回"：
 // 闭集属性（orientation 之类）与尚未建模的新属性都能无损往返。
+// quickxml 侧直接用 attrMapOf，本函数只服务仍持 xml.StartElement 的冷栈调用点。
 func attrsOf(start xml.StartElement) map[string]string {
 	m := make(map[string]string, len(start.Attr))
 	for _, a := range start.Attr {
@@ -82,8 +87,8 @@ func keysOf(attrs map[string]string) []string {
 //
 // 页签颜色进 Sheet.TabColor，其余开关进 Page.Sheet；发布信息与扩展
 // 模型无处存放，按既定口径标记整份部件需要留原字节。
-func (st *sheetState) readSheetPr(dec *xml.Decoder, start xml.StartElement, sh *model.Sheet) error {
-	rest := attrsOf(start)
+func (st *sheetState) readSheetPr(d *quickxml.Dec, sh *model.Sheet) error {
+	rest := attrMapOf(d)
 	pr := &model.SheetPr{
 		FilterMode:           takeBool(rest, "filterMode", false),
 		EnableCFACalculation: takeBool(rest, "enableFormatConditionsCalculation", true),
@@ -93,104 +98,103 @@ func (st *sheetState) readSheetPr(dec *xml.Decoder, start xml.StartElement, sh *
 		st.markRaw("sheetPr attributes " + strings.Join(keysOf(left), ", "))
 	}
 	sh.EnsurePage().Sheet = pr
-	return eachChildAttrs(dec, "sheetPr", func(child xml.StartElement) {
-		switch child.Name.Local {
+	return eachChildAttrsQ(d, "sheetPr", func(name string, child attrMap) {
+		switch name {
 		case "tabColor":
-			sh.TabColor = readColor(child).model()
+			sh.TabColor = readColorMap(child).model()
 		case "outlinePr":
-			pr.SummaryBelow = attrBool(child, "summaryBelow", true)
-			pr.SummaryRight = attrBool(child, "summaryRight", true)
+			pr.SummaryBelow = child.boolean("summaryBelow", true)
+			pr.SummaryRight = child.boolean("summaryRight", true)
 		case "pageSetUpPr":
-			pr.FitToPage = attrBool(child, "fitToPage", false)
+			pr.FitToPage = child.boolean("fitToPage", false)
 		default:
 			// spu/pr/extLst：发布链接与扩展内容不在模型里。
-			st.markRaw("sheetPr <" + child.Name.Local + ">")
+			st.markRaw("sheetPr <" + name + ">")
 		}
 	})
 }
 
 // readSheetViews 读取第一个 sheetView 的显示设置与窗格。
-func (st *sheetState) readSheetViews(dec *xml.Decoder, sh *model.Sheet) error {
+func (st *sheetState) readSheetViews(d *quickxml.Dec, sh *model.Sheet) error {
 	// 一个表可有多个 sheetView（多窗口显示）。统一模型只有一份窗口状态，
 	// 取第一个视图，与 Excel 重新打开时的表现一致。
 	first := true
-	return forEachChild(dec, "sheetViews", func(view xml.StartElement) error {
-		if view.Name.Local != "sheetView" {
-			return skipElement(dec)
+	return forEachChildQ(d, "sheetViews", func() error {
+		if string(d.Name()) != "sheetView" {
+			return skipElementQ(d)
 		}
 		if first {
 			first = false
 			v := sh.EnsureView()
-			v.Zoom = attrInt(view, "zoomScale", 0)
-			v.ZoomNormal = attrInt(view, "zoomScaleNormal", 0)
-			v.ShowGridLines = attrBool(view, "showGridLines", true)
-			v.ShowRowColHeaders = attrBool(view, "showRowColHeaders", true)
-			v.ShowRuler = attrBool(view, "showRuler", true)
-			v.ShowFormulas = attrBool(view, "showFormulas", false)
-			v.ShowZeros = attrBool(view, "showZeros", true)
-			v.TabSelected = attrBool(view, "tabSelected", false)
-			v.RightToLeft = attrBool(view, "rightToLeft", false)
+			v.Zoom = attrIntQ(d, "zoomScale", 0)
+			v.ZoomNormal = attrIntQ(d, "zoomScaleNormal", 0)
+			v.ShowGridLines = attrBoolQ(d, "showGridLines", true)
+			v.ShowRowColHeaders = attrBoolQ(d, "showRowColHeaders", true)
+			v.ShowRuler = attrBoolQ(d, "showRuler", true)
+			v.ShowFormulas = attrBoolQ(d, "showFormulas", false)
+			v.ShowZeros = attrBoolQ(d, "showZeros", true)
+			v.TabSelected = attrBoolQ(d, "tabSelected", false)
+			v.RightToLeft = attrBoolQ(d, "rightToLeft", false)
 		}
 		if sh.FreezePane != nil {
-			return skipElement(dec)
+			return skipElementQ(d)
 		}
-		return eachChildAttrs(dec, "sheetView", func(child xml.StartElement) {
-			if child.Name.Local != "pane" {
+		return eachChildAttrsQ(d, "sheetView", func(name string, child attrMap) {
+			if name != "pane" {
 				// selection 只记录光标位置，不影响打开后的排版。
 				return
 			}
 			sh.FreezePane = &model.PaneInfo{
-				XSplit:      attrInt(child, "xSplit", 0),
-				YSplit:      attrInt(child, "ySplit", 0),
-				TopLeftCell: attrString(child, "topLeftCell", ""),
-				ActivePane:  paneName(attrString(child, "activePane", "bottomRight")),
-				State:       paneState(attrString(child, "state", "frozen")),
+				XSplit:      child.integer("xSplit", 0),
+				YSplit:      child.integer("ySplit", 0),
+				TopLeftCell: child.str("topLeftCell", ""),
+				ActivePane:  paneName(child.str("activePane", "bottomRight")),
+				State:       paneState(child.str("state", "frozen")),
 			}
 		})
 	})
 }
 
-func (st *sheetState) readSheetFormat(sh *model.Sheet, start xml.StartElement) {
+func (st *sheetState) readSheetFormat(sh *model.Sheet, start attrMap) {
 	f := &model.SheetFormat{
-		DefaultRowHeight: attrFloat(start, "defaultRowHeight", 0),
-		DefaultColWidth:  attrFloat(start, "defaultColWidth", 0),
-		DyDescent:        attrFloat(start, "dyDescent", 0),
-		BaseColWidth:     attrInt(start, "baseColWidth", 0),
-		OutlineLevelRow:  attrInt(start, "outlineLevelRow", 0),
-		OutlineLevelCol:  attrInt(start, "outlineLevelCol", 0),
-		CustomHeight:     attrBool(start, "customHeight", false),
-		ZeroHeight:       attrBool(start, "zeroHeight", false),
-		ThickTop:         attrBool(start, "thickTop", false),
-		ThickBottom:      attrBool(start, "thickBottom", false),
+		DefaultRowHeight: start.floaty("defaultRowHeight", 0),
+		DefaultColWidth:  start.floaty("defaultColWidth", 0),
+		DyDescent:        start.floaty("dyDescent", 0),
+		BaseColWidth:     start.integer("baseColWidth", 0),
+		OutlineLevelRow:  start.integer("outlineLevelRow", 0),
+		OutlineLevelCol:  start.integer("outlineLevelCol", 0),
+		CustomHeight:     start.boolean("customHeight", false),
+		ZeroHeight:       start.boolean("zeroHeight", false),
+		ThickTop:         start.boolean("thickTop", false),
+		ThickBottom:      start.boolean("thickBottom", false),
 	}
 	sh.Format = f
 }
 
-func (st *sheetState) readPageMargins(sh *model.Sheet, start xml.StartElement) {
+func (st *sheetState) readPageMargins(sh *model.Sheet, start attrMap) {
 	sh.EnsurePage().Margins = &model.PageMargins{
-		Left:   attrFloat(start, "left", 0),
-		Right:  attrFloat(start, "right", 0),
-		Top:    attrFloat(start, "top", 0),
-		Bottom: attrFloat(start, "bottom", 0),
-		Header: attrFloat(start, "header", 0),
-		Footer: attrFloat(start, "footer", 0),
+		Left:   start.floaty("left", 0),
+		Right:  start.floaty("right", 0),
+		Top:    start.floaty("top", 0),
+		Bottom: start.floaty("bottom", 0),
+		Header: start.floaty("header", 0),
+		Footer: start.floaty("footer", 0),
 	}
 }
 
-func (st *sheetState) readPrintOptions(sh *model.Sheet, start xml.StartElement) {
+func (st *sheetState) readPrintOptions(sh *model.Sheet, start attrMap) {
 	sh.EnsurePage().Options = &model.PrintOptions{
-		GridLines:          attrBool(start, "gridLines", false),
-		GridLinesSet:       attrBool(start, "gridLinesSet", true),
-		Headings:           attrBool(start, "headings", false),
-		HorizontalCentered: attrBool(start, "horizontalCentered", false),
-		VerticalCentered:   attrBool(start, "verticalCentered", false),
+		GridLines:          start.boolean("gridLines", false),
+		GridLinesSet:       start.boolean("gridLinesSet", true),
+		Headings:           start.boolean("headings", false),
+		HorizontalCentered: start.boolean("horizontalCentered", false),
+		VerticalCentered:   start.boolean("verticalCentered", false),
 	}
 }
 
 // readPageSetup 读取打印设置。三个 r:id 属性单独解析成部件名，
 // 其余未建模的新属性留在 Extra 里原样带回。
-func (st *sheetState) readPageSetup(sh *model.Sheet, start xml.StartElement) {
-	rest := attrsOf(start)
+func (st *sheetState) readPageSetup(sh *model.Sheet, rest attrMap) {
 	s := &model.PageSetup{
 		Orientation:        takeString(rest, "orientation"),
 		Spacing:            takeString(rest, "spacing"),
@@ -215,9 +219,9 @@ func (st *sheetState) readPageSetup(sh *model.Sheet, start xml.StartElement) {
 
 	// r:id 属性要过关系表才能变成部件名；解析不出来时按未写处理，
 	// 因为写回一个悬空的 rId 会让 Excel 直接报文件需要修复。
-	s.PrinterSettings = st.relationTarget(start, "id")
-	s.HeadRef = st.relationTarget(start, "head")
-	s.FootRef = st.relationTarget(start, "foot")
+	s.PrinterSettings = st.relationTarget(rest, "id")
+	s.HeadRef = st.relationTarget(rest, "head")
+	s.FootRef = st.relationTarget(rest, "foot")
 	for _, name := range []string{"id", "head", "foot"} {
 		delete(rest, name)
 	}
@@ -237,10 +241,10 @@ func takeString(attrs map[string]string, name string) string {
 	return v
 }
 
-// relationTarget 把 start 上的 r:id 类属性解析为包内部件名。
+// relationTarget 把属性字典里的 r:id 类属性解析为包内部件名。
 // 本表没注入部件名与关系表（opt.Part 为空）时返回空串。
-func (st *sheetState) relationTarget(start xml.StartElement, local string) string {
-	id, ok := attr(start, local)
+func (st *sheetState) relationTarget(attrs attrMap, local string) string {
+	id, ok := attrs[local]
 	if !ok || strings.TrimSpace(id) == "" {
 		return ""
 	}
@@ -258,21 +262,23 @@ func (st *sheetState) relationTarget(start xml.StartElement, local string) strin
 	return opc.Resolve(st.opt.Part, r.Target)
 }
 
-func (st *sheetState) readHeaderFooter(dec *xml.Decoder, sh *model.Sheet, start xml.StartElement) error {
+func (st *sheetState) readHeaderFooter(d *quickxml.Dec, sh *model.Sheet) error {
 	hf := &model.HeaderFooter{
-		DifferentOddEven: attrBool(start, "differentOddEven", false),
-		DifferentFirst:   attrBool(start, "differentFirst", false),
-		ScaleWithDoc:     attrBool(start, "scaleWithDoc", true),
-		AlignWithMargins: attrBool(start, "alignWithMargins", true),
+		DifferentOddEven: attrBoolQ(d, "differentOddEven", false),
+		DifferentFirst:   attrBoolQ(d, "differentFirst", false),
+		ScaleWithDoc:     attrBoolQ(d, "scaleWithDoc", true),
+		AlignWithMargins: attrBoolQ(d, "alignWithMargins", true),
 	}
 	sh.EnsurePage().Footer = hf
-	return forEachChild(dec, "headerFooter", func(child xml.StartElement) error {
+	var scratch []byte
+	return forEachChildQ(d, "headerFooter", func() error {
+		name := string(d.Name())
 		// 控制码（&L/&C/&R、&P/&N）原样保存：重新拼写只会引入差异。
-		text, err := textUntil(dec)
-		if err != nil {
+		if err := textUntilQ(d, &scratch); err != nil {
 			return err
 		}
-		switch child.Name.Local {
+		text := string(scratch)
+		switch name {
 		case "oddHeader":
 			hf.OddHeader = text
 		case "oddFooter":
@@ -286,7 +292,7 @@ func (st *sheetState) readHeaderFooter(dec *xml.Decoder, sh *model.Sheet, start 
 		case "firstFooter":
 			hf.FirstFooter = text
 		default:
-			st.markRaw("headerFooter <" + child.Name.Local + ">")
+			st.markRaw("headerFooter <" + name + ">")
 		}
 		return nil
 	})
@@ -296,19 +302,19 @@ func (st *sheetState) readHeaderFooter(dec *xml.Decoder, sh *model.Sheet, start 
 //
 // 容器上的 count/manualBreakCount 是派生值，这里不存：写侧按子元素重算，
 // 免得原文件的计数与实际分页符不符时被照抄下去。
-func (st *sheetState) readBreaks(dec *xml.Decoder, sh *model.Sheet, container string) error {
+func (st *sheetState) readBreaks(d *quickxml.Dec, sh *model.Sheet, container string) error {
 	var out []model.PageBreak
-	err := eachChildAttrs(dec, container, func(b xml.StartElement) {
-		if b.Name.Local != "brk" {
+	err := eachChildAttrsQ(d, container, func(name string, b attrMap) {
+		if name != "brk" {
 			return
 		}
 		out = append(out, model.PageBreak{
-			ID:        attrInt(b, "id", 0),
-			Min:       attrInt(b, "min", 0),
-			Max:       attrInt(b, "max", 0),
-			Manual:    attrBool(b, "man", true),
-			NoEndCase: attrBool(b, "noEndCase", true),
-			Standard:  attrBool(b, "standard", true),
+			ID:        b.integer("id", 0),
+			Min:       b.integer("min", 0),
+			Max:       b.integer("max", 0),
+			Manual:    b.boolean("man", true),
+			NoEndCase: b.boolean("noEndCase", true),
+			Standard:  b.boolean("standard", true),
 		})
 	})
 	if err != nil {

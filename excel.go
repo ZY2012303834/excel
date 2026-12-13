@@ -102,7 +102,7 @@ const (
 	MaxRowIndex = model.MaxRowIndex
 	MaxColIndex = model.MaxColIndex
 
-	// 保留策略跟着导出来：WithWritePreserve 收的就是这个枚举，
+	// PreserveBestEffort 保留策略跟着导出来：WithWritePreserve 收的就是这个枚举，
 	// 让用户为一个档位额外 import model 包不值。
 	PreserveBestEffort = model.PreserveBestEffort
 	PreserveRaw        = model.PreserveRaw
