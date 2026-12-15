@@ -1,11 +1,7 @@
 package excel
 
 // Version 是本库的语义化版本号。
-//
-// 阶段 1（0.1.0）只有统一模型、错误体系、驱动契约与格式识别，未提供任何读写实现。
-// 阶段 2（0.2.0）交付 xlsx / xlsm 的只读链路与部件保留基线，
-// 写出仍属阶段 3，调用方会得到 ErrUnsupportedFeature。
-const Version = "0.2.0"
+const Version = "0.0.1"
 
 // SupportedFormats 返回当前已注册驱动覆盖的格式列表。
 //
